@@ -6,7 +6,7 @@
 - 竖直长条形障碍物，撞到即失败
 - 目标：让小物体经过目标点；成功后随机生成新目标
 - 每次生成的关卡都保证至少存在一条可行轨迹（角度与初速度的组合不唯一）
-操作：↑/↓ 调角度，←/→ 调初速度，空格发射，R 重开当前目标
+操作：↑/↓ 调角度，←/→ 调初速度，空格发射，R 换一个新目标
 """
 
 import math
@@ -31,6 +31,11 @@ HIT_TOL = 16                   # 命中判定容差（像素）
 
 ANGLE_MIN, ANGLE_MAX = 5, 85   # 角度范围（度）
 SPEED_MIN, SPEED_MAX = 2, 60   # 初速度范围（m/s）
+MAX_STEP = 0.05                # 碰撞检测时小球每步最多移动的距离（米），须小于障碍物最小宽度 8px = 0.2m
+
+# 依次尝试 Windows / macOS / Linux 上常见的中文字体，都没有时才用 arial（中文会显示成方块）
+FONTS = ("microsoftyahei,simhei,pingfangsc,hiraginosansgb,stheitimedium,"
+         "notosanscjksc,wenquanyimicrohei,wenquanyizenhei,droidsansfallback,arial")
 
 BG      = (245, 247, 250)
 GROUND  = (90, 80, 70)
@@ -56,7 +61,7 @@ def to_canvas(x, y):
 
 
 def required_speed(angle_deg, tx, ty):
-    """以 angle_deg 击中物理坐标 (tx,ty) 所需的最小初速度，无解返回 None"""
+    """以 angle_deg 击中物理坐标 (tx,ty) 所需的初速度，无解返回 None"""
     lx, ly = to_phys(*LAUNCH_POS)
     dx, dy = tx - lx, ty - ly
     th = math.radians(angle_deg)
@@ -74,20 +79,22 @@ def traj_point(lx, ly, v, angle_deg, t):
 
 
 def trajectory_hits_obstacle(v, angle_deg, obstacle):
-    """模拟整条轨迹，判断是否撞到障碍物（obstacle 为物理坐标矩形 x,y,w,h）"""
+    """判断整条轨迹是否撞到立于地面的障碍物（obstacle 为物理坐标矩形 x,y,w,h）
+
+    直接用轨迹方程 y(x) 判断，不必逐点模拟：抛物线向上凸，
+    在障碍物所占的 [ox, ox+ow] 区间内，最低点一定在区间的某一端。
+    """
     lx, ly = to_phys(*LAUNCH_POS)
-    ox, oy, ow, oh = obstacle
+    ox, _, ow, oh = obstacle
     th = math.radians(angle_deg)
-    t_total = 2 * v * math.sin(th) / G + 0.05
-    steps = max(60, int(t_total / 0.004))
-    for i in range(steps + 1):
-        t = t_total * i / steps
-        x, y = traj_point(lx, ly, v, angle_deg, t)
-        if y <= 0:
-            break
-        if ox <= x <= ox + ow and oy <= y <= oy + oh:
-            return True
-    return False
+
+    def height(x):
+        dx = x - lx
+        return ly + dx * math.tan(th) - G * dx * dx / (2 * (v * math.cos(th)) ** 2)
+
+    if height(ox) <= 0:    # 到达障碍物之前就已落地
+        return False
+    return min(height(ox), height(ox + ow)) <= oh
 
 
 def find_working_solutions(target, obstacle):
@@ -96,7 +103,7 @@ def find_working_solutions(target, obstacle):
     sols = []
     for deg in range(ANGLE_MIN, ANGLE_MAX + 1):
         v = required_speed(deg, tx, ty)
-        if v is None or v > SPEED_MAX * 1.6:
+        if v is None or not SPEED_MIN <= v <= SPEED_MAX:
             continue
         if not trajectory_hits_obstacle(v, deg, obstacle):
             sols.append((deg, v))
@@ -131,8 +138,8 @@ class Game:
         pygame.display.set_caption("斜抛运动小游戏")
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
         self.clock = pygame.time.Clock()
-        self.font = pygame.font.SysFont("microsoftyahei,simhei,arial", 20)
-        self.big = pygame.font.SysFont("microsoftyahei,simhei,arial", 34, bold=True)
+        self.font = pygame.font.SysFont(FONTS, 20)
+        self.big = pygame.font.SysFont(FONTS, 34, bold=True)
         self.angle = 45.0
         self.speed = 22.0
         self.attempts = 0
@@ -140,6 +147,7 @@ class Game:
         self.message = "调整角度与初速度，空格发射！"
         self.msg_color = TEXT_C
         self.flying = False
+        self.won = False        # 已命中，正在等待生成新目标
         self.ball_t = 0.0
         self.ball = None        # (v, angle)
         self.trail = []
@@ -150,12 +158,14 @@ class Game:
         self.target, self.obstacle = new_level()
         self.sols = find_working_solutions(self.target, self.obstacle)
         self.flying = False
+        self.won = False
+        pygame.time.set_timer(pygame.USEREVENT, 0)  # 取消尚未触发的换关定时器
         self.ball = None
         self.trail = []
         self.failed_trail = []
 
     def fire(self):
-        if self.flying:
+        if self.flying or self.won:
             return
         self.failed_trail = []  # 新一次尝试开始后，之前的失败轨迹不再显示
         self.attempts += 1
@@ -167,18 +177,25 @@ class Game:
         self.msg_color = TEXT_C
 
     def update_ball(self, dt):
-        v, ang = self.ball
-        lx, ly = to_phys(*LAUNCH_POS)
-        self.ball_t += dt
-        x, y = traj_point(lx, ly, v, ang, self.ball_t)
-        cx, cy = to_canvas(x, y)
-        self.trail.append((cx, cy))
+        """推进一帧。一帧内小球可能移动几十像素，因此拆成小步检测，避免跳过障碍物"""
+        steps = max(1, math.ceil(self.ball[0] * dt / MAX_STEP))
+        for _ in range(steps):
+            self.step_ball(dt / steps)
+            if not self.flying:
+                break
+        x, y = traj_point(*to_phys(*LAUNCH_POS), *self.ball, self.ball_t)
+        self.trail.append(to_canvas(x, y))
+        if not self.flying and not self.won:
+            self.failed_trail = list(self.trail)
 
-        ox, oy, ow, oh = self.obstacle
+    def step_ball(self, dt):
+        self.ball_t += dt
+        x, y = traj_point(*to_phys(*LAUNCH_POS), *self.ball, self.ball_t)
+
         # 撞障碍物
+        ox, oy, ow, oh = self.obstacle
         if ox <= x <= ox + ow and oy <= y <= oy + oh:
             self.flying = False
-            self.failed_trail = list(self.trail)
             self.message = "撞到障碍物，失败了！调整后再试（空格重发）"
             self.msg_color = BAD_C
             return
@@ -186,18 +203,17 @@ class Game:
         txp, typ = to_phys(*self.target)
         if (x - txp) ** 2 + (y - typ) ** 2 <= (HIT_TOL / PX_PER_M) ** 2:
             self.flying = False
+            self.won = True
             self.success += 1
             self.message = "命中目标！即将生成新目标..."
             self.msg_color = OK_C
             pygame.time.set_timer(pygame.USEREVENT, 1200, loops=1)
             return
         # 落地
-        if y <= 0 and self.ball_t > 0.05:
+        if y <= 0:
             self.flying = False
-            self.failed_trail = list(self.trail)
             self.message = "没有命中目标，失败了！调整后再试（空格重发）"
             self.msg_color = BAD_C
-            return
 
     # ---------- 绘制 ----------
     def draw(self):
@@ -253,7 +269,7 @@ class Game:
                 if e.type == pygame.QUIT:
                     pygame.quit()
                     sys.exit()
-                if e.type == pygame.USEREVENT:
+                if e.type == pygame.USEREVENT and self.won:
                     self.next_level()
                     self.message = "新目标已生成，继续挑战！"
                     self.msg_color = TEXT_C
@@ -262,7 +278,6 @@ class Game:
                         self.fire()
                     elif e.key == pygame.K_r:
                         self.next_level()
-                        self.attempts = 0
                         self.message = "已换新目标，祝好运！"
                         self.msg_color = TEXT_C
             keys = pygame.key.get_pressed()
